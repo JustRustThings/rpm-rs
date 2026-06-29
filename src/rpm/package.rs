@@ -206,6 +206,22 @@ impl Package {
         Ok(())
     }
 
+    /// Read the uncompressed payload (cpio archive) size from the current
+    /// signature header, if present.
+    #[cfg(feature = "signature-meta")]
+    fn preserved_archive_size(&self) -> Option<u64> {
+        self.metadata
+            .signature
+            .get_entry_data_as_u64(IndexSignatureTag::RPMSIGTAG_LONGARCHIVESIZE)
+            .or_else(|_| {
+                self.metadata
+                    .signature
+                    .get_entry_data_as_u32(IndexSignatureTag::RPMSIGTAG_PAYLOADSIZE)
+                    .map(u64::from)
+            })
+            .ok()
+    }
+
     // TODO: this should perhaps modify the header in-place instead?
     /// Generate a fresh, unsigned signature header
     #[cfg(feature = "signature-meta")]
@@ -216,12 +232,22 @@ impl Package {
         self.metadata.header.write(&mut header_bytes)?;
         let header_digest_sha256 = hex::encode(sha2::Sha256::digest(header_bytes.as_slice()));
         let header_digest_sha3_256 = hex::encode(sha3::Sha3_256::digest(header_bytes.as_slice()));
+        // Preserve the uncompressed payload size before replacing the header.
+        // Rebuilding the signature header (when signing or clearing signatures)
+        // otherwise drops this value, which breaks repository indexers such as
+        // createrepo_c / GCP Artifact Registry that require the uncompressed
+        // payload size. Standard RPM tooling preserves it across re-signing, so we
+        // carry it over too.
+        let archive_size = self.preserved_archive_size();
         let mut sig_header_builder = SignatureHeaderBuilder::new()
             .set_sha256_digest(&header_digest_sha256)
             .set_sha3_256_digest(&header_digest_sha3_256);
         if self.metadata.signature.has_v4_size_header() {
             sig_header_builder = sig_header_builder
                 .set_content_length(header_bytes.len() as u64 + self.content.len() as u64);
+        }
+        if let Some(size) = archive_size {
+            sig_header_builder = sig_header_builder.set_archive_size(size);
         }
         self.metadata.signature = sig_header_builder.build()?;
 
@@ -273,6 +299,14 @@ impl Package {
         let header_digest_sha256 = hex::encode(sha2::Sha256::digest(header_bytes.as_slice()));
         let header_signature = signer.sign(header_bytes.as_slice(), t)?;
 
+        // Preserve the uncompressed payload size before replacing the header.
+        // Rebuilding the signature header (when signing or clearing signatures)
+        // otherwise drops this value, which breaks repository indexers such as
+        // createrepo_c / GCP Artifact Registry that require the uncompressed
+        // payload size. Standard RPM tooling preserves it across re-signing, so we
+        // carry it over too.
+        let archive_size = self.preserved_archive_size();
+
         let mut sig_header_builder = SignatureHeaderBuilder::new();
 
         if self.metadata.signature.has_v4_size_header() {
@@ -280,11 +314,16 @@ impl Package {
                 .set_content_length(header_bytes.len() as u64 + self.content.len() as u64);
         }
 
-        let sig_header = sig_header_builder
+        sig_header_builder = sig_header_builder
             .set_sha256_digest(&header_digest_sha256)
             .set_content_length(header_bytes.len() as u64 + self.content.len() as u64)
-            .add_openpgp_signature(header_signature)
-            .build()?;
+            .add_openpgp_signature(header_signature);
+
+        if let Some(size) = archive_size {
+            sig_header_builder = sig_header_builder.set_archive_size(size);
+        }
+
+        let sig_header = sig_header_builder.build()?;
 
         self.metadata.signature = sig_header;
         Ok(())

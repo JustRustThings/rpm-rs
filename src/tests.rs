@@ -17,6 +17,45 @@ fn cargo_manifest_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Re-signing rebuilds the signature header from scratch. The uncompressed
+/// payload (cpio archive) size must be carried over, otherwise repository
+/// indexers (createrepo_c / GCP Artifact Registry) reject the package with
+/// "uncompressed payload size not found in headers".
+#[test]
+#[cfg(all(feature = "signature-meta", feature = "signature-pgp"))]
+fn test_signing_preserves_archive_size() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::signature::pgp::Signer;
+
+    // This package stores the archive size as RPMSIGTAG_PAYLOADSIZE.
+    let mut package = Package::open(rpm_389_ds_file_path())?;
+    let original = package
+        .metadata
+        .signature
+        .get_entry_data_as_u32(IndexSignatureTag::RPMSIGTAG_PAYLOADSIZE)?;
+    assert_eq!(original, 510_164);
+
+    let raw_secret_key = std::fs::read(cargo_manifest_dir().join("test_assets/secret_key.asc"))?;
+    let signer = Signer::load_from_asc_bytes(&raw_secret_key)?;
+    package.sign_with_timestamp(signer, 1_600_000_000)?;
+
+    // The freshly built signature header must still carry the same value,
+    // whichever tag form it lands in.
+    let preserved = package
+        .metadata
+        .signature
+        .get_entry_data_as_u32(IndexSignatureTag::RPMSIGTAG_PAYLOADSIZE)
+        .or_else(|_| {
+            package
+                .metadata
+                .signature
+                .get_entry_data_as_u64(IndexSignatureTag::RPMSIGTAG_LONGARCHIVESIZE)
+                .map(|v| v as u32)
+        })?;
+    assert_eq!(preserved, original);
+
+    Ok(())
+}
+
 #[test]
 fn test_rpm_builder() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg_attr(not(feature = "gzip-compression"), allow(unused_variables, unused_mut))]
